@@ -30,8 +30,9 @@ Android App：多個帳號分頁、登入狀態完全隔離、每日一鍵簽到
 }
 ```
 
-步驟類型：`wait`（ms）、`clickText`（依序找文字完全符合、再找包含的按鈕點擊）、`clickSelector`（CSS selector）、`js`（任意 JS）。
-判斷順序：先看 alreadyTexts → 再看 loginDroppedTexts → 跑 steps → 用 successTexts / alreadyTexts 確認結果。
+步驟類型：`wait`（ms）、`clickText`（輪詢找可見按鈕點擊；`texts` 可加 `"regex": true` 用正則比對，例如 `領取.*積分`；`timeoutMs` 輪詢上限，預設 8000）、`waitForText`（輪詢等文字出現）、`clickSelector`（CSS selector，輪詢）、`js`（任意 JS，可用內建 `__mcVis/__mcText/__mcClick`，回傳字串會進結果 log）。步驟可加 `"skipIfClicked": true`：已點到領取按鈕就略過（例如開彈窗的入口步驟）。
+`claimPattern`（正則）：領取按鈕文字。引擎先輪詢等頁面渲染（領取按鈕/已簽到/未登入文字），跑完 steps 後確認：看到 successTexts、或點過領取且按鈕消失、或彈窗無領取按鈕但有已領/倒數 → 成功/已簽到。每步結果都寫進結果彈窗的 log，方便除錯。
+注意：可見判斷不能用 `offsetParent`——fixed 彈窗內元素它會是 null，按鈕會被誤判不可見（build-4 全未確認的主因）。
 
 ## 已知風險
 - **Google 登入**：Google 有時會擋 App 內建 WebView 的 OAuth（disallowed_useragent）。本 App 用 Chrome 式 UA 並支援彈出視窗（Google 登入常開 popup），多數情況可過；若被擋，備案是先在該分頁登入 Google 帳號本身再登入網站，或改用 Custom Tab 登入（但 Custom Tab 無法隔離多帳號）。需真機驗證。

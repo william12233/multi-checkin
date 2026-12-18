@@ -20,7 +20,9 @@ import java.util.*
 
 data class Account(val id: String, var name: String, var scriptId: String, var status: String = "尚未簽到")
 data class SiteScript(val id: String, val name: String, val startUrl: String,
-    val loginDropped: List<String>, val already: List<String>, val success: List<String>, val steps: JSONArray)
+    val loginDropped: List<String>, val already: List<String>, val success: List<String>, val steps: JSONArray,
+    val claimPattern: String? = null)
+data class RunOutcome(val result: String, val log: List<String>)
 
 object Store {
     fun prefs(c: Context) = c.getSharedPreferences("mc", Context.MODE_PRIVATE)
@@ -38,7 +40,8 @@ object Store {
         val o = JSONObject(c.assets.open("scripts/$f").bufferedReader().readText())
         fun strs(k: String) = o.optJSONArray(k)?.let { a -> List(a.length()) { a.getString(it) } } ?: emptyList()
         SiteScript(o.getString("id"), o.getString("name"), o.getString("startUrl"),
-            strs("loginDroppedTexts"), strs("alreadyTexts"), strs("successTexts"), o.getJSONArray("steps"))
+            strs("loginDroppedTexts"), strs("alreadyTexts"), strs("successTexts"), o.getJSONArray("steps"),
+            o.optString("claimPattern").ifBlank { null })
     }
 }
 
@@ -115,6 +118,7 @@ class MainActivity : Activity() {
     private fun statusColor(status: String) = when {
         status.contains("成功") || status.contains("已簽到") -> Color.rgb(74, 199, 120)
         status.contains("登入掉了") || status.contains("失敗") -> Color.rgb(240, 96, 84)
+        status.contains("未確認") -> Color.rgb(240, 178, 84)
         else -> muted }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -261,18 +265,43 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f); setPadding(dp(8), 0, 0, 0) })
         bar.addView(btn("重新整理").apply { setOnClickListener { wv.reload() } })
         bar.addView(btn("執行簽到", true).apply { setOnClickListener {
-            scope.launch { toast(runScript(wv, script)); } } })
+            scope.launch { val o = runScript(wv, script)
+                showResults(listOf(Triple(acc.name, o.result, o.log))) {} } } })
         layout.addView(bar)
         layout.addView(wv, LinearLayout.LayoutParams(-1, 0, 1f))
         setRoot(layout); wv.requestFocus(); wv.loadUrl(script.startUrl)
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
-    private suspend fun eval(wv: WebView, js: String): String = suspendCancellableCoroutine { cont ->
-        wv.evaluateJavascript(js) { v -> cont.resume(v ?: "null") {} } }
+
+    // JS helpers. Visibility must NOT use offsetParent: elements inside a position:fixed
+    // dialog (like Creen's 每日簽到 popup) report offsetParent=null in Chrome/WebView,
+    // which filtered out the 領取 button entirely — the build-4 all-unconfirmed bug.
+    private val jsPrelude = """
+        window.__mcVis=function(e){if(!e)return false;var r=e.getBoundingClientRect();
+          if(r.width<2||r.height<2)return false;var s=getComputedStyle(e);
+          return s.display!=='none'&&s.visibility!=='hidden'&&parseFloat(s.opacity)>0;};
+        window.__mcText=function(e){return ((e.innerText||e.textContent||'')+'').replace(/\s+/g,' ').trim();};
+        window.__mcClick=function(e){try{e.scrollIntoView({block:'center'});}catch(_){}
+          ['pointerdown','mousedown','pointerup','mouseup'].forEach(function(t){
+            try{e.dispatchEvent(new PointerEvent(t,{bubbles:true,cancelable:true,view:window,pointerId:1}));}
+            catch(_){e.dispatchEvent(new MouseEvent(t,{bubbles:true,cancelable:true,view:window}));}});
+          e.click();};
+    """.trimIndent()
+
+    private suspend fun eval(wv: WebView, js: String): String {
+        val raw = withTimeoutOrNull(6000) {
+            suspendCancellableCoroutine<String> { cont ->
+                wv.evaluateJavascript(js) { v -> if (cont.isActive) cont.resume(v ?: "null") {} } }
+        } ?: return ""
+        return try {
+            val v = org.json.JSONTokener(raw).nextValue()
+            if (v == JSONObject.NULL) "" else v.toString()
+        } catch (e: Exception) { raw.trim('"') }
+    }
     private suspend fun pageText(wv: WebView): String =
-        eval(wv, "(document.body?document.body.innerText:'')").trim('"')
-            .replace("\\n", "\n").replace("\\u003C", "<")
+        eval(wv, "(document.body?document.body.innerText:'')")
+
     private suspend fun loadAndWait(wv: WebView, url: String) {
         suspendCancellableCoroutine<Unit> { cont ->
             wv.webViewClient = object : WebViewClient() {
@@ -282,42 +311,179 @@ class MainActivity : Activity() {
             wv.loadUrl(url)
             Handler(Looper.getMainLooper()).postDelayed({ if (cont.isActive) cont.resume(Unit) {} }, 20000)
         }
-        delay(2000)
-    }
-    private suspend fun clickText(wv: WebView, texts: List<String>): Boolean {
-        val arr = JSONArray(texts).toString()
-        val r = eval(wv, """(function(){var ts=$arr;var els=[...document.querySelectorAll('button,a,[role=button],div,span')];
-            for(var t of ts){var e=els.filter(x=>x.offsetParent!==null&&(x.innerText||'').trim()===t)
-            .sort((a,b)=>a.innerText.length-b.innerText.length)[0];
-            if(e){e.click();return 'ok:'+t;}}
-            for(var t of ts){var e2=els.filter(x=>x.offsetParent!==null&&(x.innerText||'').includes(t))
-            .sort((a,b)=>a.innerText.length-b.innerText.length)[0];
-            if(e2){e2.click();return 'ok:'+t;}}return 'none';})()""")
-        return r.contains("ok:")
+        delay(800)
     }
 
-    private suspend fun runScript(wv: WebView, script: SiteScript): String {
+    // Find a visible clickable whose text matches (regex or contains) and click the real
+    // button-like element with the shortest text. Returns matched text, or "" if none.
+    private fun clickJs(texts: List<String>, regex: Boolean) = """(function(){$jsPrelude
+        var pats=${JSONArray(texts)};var useRe=$regex;
+        var els=[...document.querySelectorAll('button,a,[role=button],input[type=button],input[type=submit],div,span')];
+        var cands=[];
+        els.forEach(function(e){if(e.disabled||!__mcVis(e))return;var t=__mcText(e);
+          if(!t||t.length>60)return;
+          var ok=useRe?pats.some(function(p){return new RegExp(p).test(t);})
+                      :pats.some(function(p){return t===p||t.indexOf(p)>=0;});
+          if(ok){var pri=/^(BUTTON|A|INPUT)$/.test(e.tagName)||e.getAttribute('role')==='button'?0:1;
+            cands.push({e:e,t:t,pri:pri});}});
+        cands.sort(function(a,b){return a.pri-b.pri||a.t.length-b.t.length;});
+        if(!cands.length)return '';
+        __mcClick(cands[0].e);return cands[0].t;})()"""
+
+    private suspend fun pollClick(wv: WebView, texts: List<String>, regex: Boolean, timeoutMs: Long): String? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val r = eval(wv, clickJs(texts, regex))
+            if (r.isNotEmpty()) return r
+            if (System.currentTimeMillis() >= deadline) return null
+            delay(500)
+        }
+    }
+    private suspend fun pollText(wv: WebView, texts: List<String>, regex: Boolean, timeoutMs: Long): String? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val text = pageText(wv)
+            val hit = texts.firstOrNull { if (regex) Regex(it).containsMatchIn(text) else text.contains(it) }
+            if (hit != null) return hit
+            if (System.currentTimeMillis() >= deadline) return null
+            delay(500)
+        }
+    }
+
+    private suspend fun runScript(wv: WebView, script: SiteScript): RunOutcome {
+        val log = mutableListOf<String>()
         loadAndWait(wv, script.startUrl)
-        var text = pageText(wv)
-        if (script.already.any { text.contains(it) }) return "今日已簽到"
-        if (script.loginDropped.any { text.contains(it) } && !script.success.any { text.contains(it) })
-            return "登入掉了，請開啟分頁重新登入"
+        log.add("已開啟 ${script.startUrl}")
+        val claimRe = script.claimPattern?.let { Regex(it) }
+        // SPA: poll until something recognizable renders instead of one fixed wait.
+        var text = ""
+        var claimPresent = false
+        val settleDeadline = System.currentTimeMillis() + 15000
+        while (true) {
+            text = pageText(wv)
+            claimPresent = claimRe?.containsMatchIn(text) == true
+            if (claimPresent || script.already.any { text.contains(it) } ||
+                script.loginDropped.any { text.contains(it) } || text.contains("每日簽到")) break
+            if (System.currentTimeMillis() >= settleDeadline) break
+            delay(700)
+        }
+        log.add("頁面狀態：" + when {
+            claimPresent -> "看到領取按鈕"
+            script.already.any { text.contains(it) } -> "顯示已簽到文字"
+            script.loginDropped.any { text.contains(it) } -> "顯示未登入文字"
+            text.contains("每日簽到") -> "簽到彈窗已開、尚無領取按鈕"
+            else -> "未辨識（等了 15 秒）" })
+        if (!claimPresent && script.already.any { text.contains(it) })
+            return RunOutcome("今日已簽到", log)
+        if (!claimPresent && script.loginDropped.any { text.contains(it) })
+            return RunOutcome("登入掉了，請開啟分頁重新登入", log)
+
+        var clickedClaim: String? = null
         for (i in 0 until script.steps.length()) {
-            val s = script.steps.getJSONObject(i)
-            when (s.getString("type")) {
-                "wait" -> delay(s.optLong("ms", 1000))
-                "clickText" -> { val a = s.getJSONArray("texts")
-                    clickText(wv, List(a.length()) { a.getString(it) }) }
-                "clickSelector" -> eval(wv, "document.querySelector(${JSONObject.quote(s.getString("selector"))})?.click()")
-                "js" -> eval(wv, s.getString("code"))
+            val st = script.steps.getJSONObject(i)
+            val type = st.getString("type")
+            if (st.optBoolean("skipIfClicked") && clickedClaim != null) {
+                log.add("步驟${i + 1} $type：已點到領取，略過"); continue
+            }
+            when (type) {
+                "wait" -> delay(st.optLong("ms", 1000))
+                "clickText" -> {
+                    val a = st.getJSONArray("texts")
+                    val texts = List(a.length()) { a.getString(it) }
+                    val timeout = st.optLong("timeoutMs", 8000)
+                    val matched = pollClick(wv, texts, st.optBoolean("regex"), timeout)
+                    if (matched != null) {
+                        log.add("步驟${i + 1} clickText：點到「$matched」")
+                        if (claimRe?.containsMatchIn(matched) == true) clickedClaim = matched
+                    } else log.add("步驟${i + 1} clickText：${timeout / 1000} 秒內找不到 ${texts.joinToString("/")}")
+                }
+                "waitForText" -> {
+                    val a = st.getJSONArray("texts")
+                    val texts = List(a.length()) { a.getString(it) }
+                    val timeout = st.optLong("timeoutMs", 8000)
+                    val hit = pollText(wv, texts, st.optBoolean("regex"), timeout)
+                    log.add("步驟${i + 1} waitForText：" + (hit?.let { "看到「$it」" } ?: "${timeout / 1000} 秒內沒看到"))
+                }
+                "clickSelector" -> {
+                    val sel = st.getString("selector")
+                    val timeout = st.optLong("timeoutMs", 8000)
+                    val deadline = System.currentTimeMillis() + timeout
+                    var ok = false
+                    while (!ok && System.currentTimeMillis() < deadline) {
+                        ok = eval(wv, """(function(){$jsPrelude
+                            var e=document.querySelector(${JSONObject.quote(sel)});
+                            if(e&&__mcVis(e)){__mcClick(e);return 'ok';}return '';})()""") == "ok"
+                        if (!ok) delay(500)
+                    }
+                    log.add("步驟${i + 1} clickSelector $sel：" + if (ok) "已點" else "找不到")
+                }
+                "js" -> {
+                    val r = eval(wv, "(function(){$jsPrelude\n${st.getString("code")}\n})()")
+                    log.add("步驟${i + 1} js：" + r.ifBlank { "（無回傳）" })
+                }
             }
         }
-        text = pageText(wv)
-        return when {
-            script.success.any { text.contains(it) } || script.already.any { text.contains(it) } -> "簽到成功"
-            script.loginDropped.any { text.contains(it) } -> "登入掉了，請開啟分頁重新登入"
-            else -> "未確認結果，請開啟分頁看一下"
+
+        // Confirm: success/already text, or claim button gone after we clicked it,
+        // or dialog showing countdown with no claim button (= already claimed today).
+        val confirmDeadline = System.currentTimeMillis() + 10000
+        while (true) {
+            text = pageText(wv)
+            val claimGone = claimRe == null || !claimRe.containsMatchIn(text)
+            when {
+                script.success.any { text.contains(it) } ->
+                    return RunOutcome(if (clickedClaim != null) "簽到成功" else "今日已簽到",
+                        log + "確認：看到成功文字")
+                clickedClaim != null && claimGone ->
+                    return RunOutcome("簽到成功", log + "確認：領取按鈕已消失")
+                clickedClaim == null && claimGone && text.contains("每日簽到") &&
+                    (script.already.any { text.contains(it) } ||
+                     Regex("""\d{1,2}:\d{2}:\d{2}""").containsMatchIn(text)) ->
+                    return RunOutcome("今日已簽到", log + "確認：彈窗無領取按鈕（已領/倒數中）")
+                clickedClaim == null && script.loginDropped.any { text.contains(it) } ->
+                    return RunOutcome("登入掉了，請開啟分頁重新登入", log + "確認：顯示未登入文字")
+            }
+            if (System.currentTimeMillis() >= confirmDeadline) break
+            delay(700)
         }
+        log.add("確認：10 秒內無成功跡象" +
+            if (clickedClaim != null) "（有點到領取但按鈕還在）" else "（沒點到領取）")
+        return RunOutcome("未確認結果，請開啟分頁看一下", log)
+    }
+
+    private fun showResults(items: List<Triple<String, String, List<String>>>, onClose: () -> Unit) {
+        val dlg = Dialog(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = rounded(cardBg, 14, line)
+            setPadding(dp(18), dp(16), dp(18), dp(14)) }
+        box.addView(label("簽到結果", 18f, true))
+        val scroll = ScrollView(this)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        items.forEach { (name, result, log) ->
+            list.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; setPadding(0, dp(10), 0, 0)
+                addView(LinearLayout(this@MainActivity).apply { gravity = Gravity.CENTER_VERTICAL
+                    addView(View(this@MainActivity).apply {
+                        background = rounded(statusColor(result), 4)
+                        layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { setMargins(0, 0, dp(8), 0) } })
+                    addView(label(name, 15f, true).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, -2, 1f) })
+                    addView(label(result, 13f, true, statusColor(result))) })
+                log.forEach { addView(label(it, 11f, color = muted).apply {
+                    setPadding(dp(16), dp(1), 0, 0) }) }
+            })
+        }
+        scroll.addView(list)
+        box.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        box.addView(btn("好", true).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(46)).apply { setMargins(0, dp(12), 0, 0) }
+            setOnClickListener { dlg.dismiss(); onClose() } })
+        dlg.setContentView(box)
+        dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.92).toInt(),
+            (resources.displayMetrics.heightPixels * 0.82).toInt())
+        dlg.setCancelable(false)
+        dlg.show()
     }
 
     private fun runAll() {
@@ -328,19 +494,19 @@ class MainActivity : Activity() {
         val holder = FrameLayout(this); layout.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
         setRoot(layout)
         scope.launch {
-            val scripts = Store.scripts(this@MainActivity); val results = mutableListOf<String>()
+            val scripts = Store.scripts(this@MainActivity)
+            val results = mutableListOf<Triple<String, String, List<String>>>()
             for (acc in accounts) {  // sequential on purpose: parallel Google prompts invalidate each other
                 status.text = "簽到中：${acc.name}（${results.size + 1}/${accounts.size}）"
                 val wv = makeWebView(acc); holder.removeAllViews(); holder.addView(wv)
                 val script = scripts.first { it.id == acc.scriptId }
-                val r = try { runScript(wv, script) } catch (e: Exception) { "失敗：${e.message}" }
-                acc.status = r; results.add("${acc.name}：$r"); wv.destroy()
+                val o = try { runScript(wv, script) }
+                        catch (e: Exception) { RunOutcome("失敗：${e.message}", emptyList()) }
+                acc.status = o.result; results.add(Triple(acc.name, o.result, o.log)); wv.destroy()
             }
             Store.save(this@MainActivity, accounts)
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            AlertDialog.Builder(this@MainActivity).setTitle("簽到結果")
-                .setMessage(results.joinToString("\n"))
-                .setPositiveButton("好") { _, _ -> showHome() }.setCancelable(false).show()
+            showResults(results) { showHome() }
         }
     }
     override fun onBackPressed() {

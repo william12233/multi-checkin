@@ -73,6 +73,16 @@ class BootReceiver : BroadcastReceiver() { override fun onReceive(c: Context, i:
 class MainActivity : Activity() {
     private lateinit var root: LinearLayout
     private var webView: WebView? = null
+    private var contentRoot: FrameLayout? = null
+    private var popupOverlay: View? = null
+    private fun setRoot(view: View) {
+        val fr = FrameLayout(this); fr.addView(view, FrameLayout.LayoutParams(-1, -1))
+        contentRoot = fr; popupOverlay = null; setContentView(fr)
+    }
+    private fun closePopup(reloadParent: WebView? = null) {
+        popupOverlay?.let { contentRoot?.removeView(it) }; popupOverlay = null
+        reloadParent?.reload(); webView?.requestFocus()
+    }
     private val scope = CoroutineScope(Dispatchers.Main)
     // Design: 石墨底 + 金色主色（沿用使用者 WMP 的石墨柔和/影院黑金口味），高對比、密集排版、圓角矩形
     private val bg = Color.rgb(23, 25, 29); private val cardBg = Color.rgb(34, 37, 43)
@@ -118,7 +128,7 @@ class MainActivity : Activity() {
         webView?.destroy(); webView = null
         val scroll = ScrollView(this); root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(bg); setPadding(0, dp(10), 0, dp(20)) }
-        scroll.addView(root); setContentView(scroll)
+        scroll.addView(root); setRoot(scroll)
         root.addView(label("多帳號簽到", 21f, true).apply { setPadding(dp(16), dp(10), dp(16), 0) })
         root.addView(label("每個帳號獨立分頁，登入不串號", 12.5f, color = muted).apply { setPadding(dp(16), dp(2), dp(16), dp(4)) })
         val accounts = Store.accounts(this); val scripts = Store.scripts(this)
@@ -197,7 +207,7 @@ class MainActivity : Activity() {
     }
 
     private fun makeWebView(acc: Account): WebView {
-        val wv = WebView(this)
+        val wv = WebView(this).apply { isFocusable = true; isFocusableInTouchMode = true }
         if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             ProfileStore.getInstance().getOrCreateProfile("acc_${acc.id}")
             WebViewCompat.setProfile(wv, "acc_${acc.id}")
@@ -209,17 +219,31 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
         wv.webChromeClient = object : WebChromeClient() {
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
-                val popup = WebView(this@MainActivity)
+                // Popup (e.g. Google sign-in) hosted full-screen in the activity, NOT in a Dialog:
+                // a WebView inside AlertDialog gets input focus but the soft keyboard never shows.
+                val popup = WebView(this@MainActivity).apply { isFocusable = true; isFocusableInTouchMode = true }
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE))
                     WebViewCompat.setProfile(popup, "acc_${acc.id}")
-                popup.settings.apply { javaScriptEnabled = true; domStorageEnabled = true
-                    userAgentString = view.settings.userAgentString }
+                popup.settings.apply { javaScriptEnabled = true; domStorageEnabled = true; databaseEnabled = true
+                    userAgentString = view.settings.userAgentString
+                    setSupportMultipleWindows(true); javaScriptCanOpenWindowsAutomatically = true }
+                CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true)
                 popup.webViewClient = WebViewClient()
-                val dlg = AlertDialog.Builder(this@MainActivity).setView(popup)
-                    .setNegativeButton("關閉", null).create()
                 popup.webChromeClient = object : WebChromeClient() {
-                    override fun onCloseWindow(window: WebView) { dlg.dismiss(); view.reload() } }
-                dlg.show()
+                    override fun onCloseWindow(window: WebView) { closePopup(view) } }
+                val overlay = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL; setBackgroundColor(bg) }
+                val bar = LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(6), dp(8), dp(6)) }
+                bar.addView(label("登入視窗", 15f, true).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f); setPadding(dp(8), 0, 0, 0) })
+                bar.addView(btn("關閉").apply { setOnClickListener { closePopup(view) } })
+                overlay.addView(bar)
+                overlay.addView(popup, LinearLayout.LayoutParams(-1, 0, 1f))
+                closePopup()
+                contentRoot?.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+                popupOverlay = overlay
+                popup.requestFocus()
                 (resultMsg.obj as WebView.WebViewTransport).webView = popup; resultMsg.sendToTarget(); return true
             }
         }
@@ -240,7 +264,7 @@ class MainActivity : Activity() {
             scope.launch { toast(runScript(wv, script)); } } })
         layout.addView(bar)
         layout.addView(wv, LinearLayout.LayoutParams(-1, 0, 1f))
-        setContentView(layout); wv.loadUrl(script.startUrl)
+        setRoot(layout); wv.requestFocus(); wv.loadUrl(script.startUrl)
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
@@ -302,7 +326,7 @@ class MainActivity : Activity() {
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg); setPadding(dp(14), dp(14), dp(14), dp(14)) }
         val status = label("準備中…", 15f, true); layout.addView(status)
         val holder = FrameLayout(this); layout.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
-        setContentView(layout)
+        setRoot(layout)
         scope.launch {
             val scripts = Store.scripts(this@MainActivity); val results = mutableListOf<String>()
             for (acc in accounts) {  // sequential on purpose: parallel Google prompts invalidate each other
@@ -319,5 +343,7 @@ class MainActivity : Activity() {
                 .setPositiveButton("好") { _, _ -> showHome() }.setCancelable(false).show()
         }
     }
-    override fun onBackPressed() { if (webView != null) showHome() else super.onBackPressed() }
+    override fun onBackPressed() {
+        if (popupOverlay != null) closePopup(webView)
+        else if (webView != null) showHome() else super.onBackPressed() }
 }

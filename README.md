@@ -41,3 +41,11 @@ Android App：多個帳號分頁、登入狀態完全隔離、每日一鍵簽到
 
 ## 建置
 GitHub Actions（`.github/workflows/build.yml`）自動建 debug APK 並發 Release。本地：`gradle assembleDebug`（需 JDK 17 + Android SDK 34）。
+
+## 簽章（重要，勿換金鑰）
+APK 用固定金鑰 `app/keystore.p12` 簽章（debug/release 皆然），versionCode = CI run number 遞增，
+所以之後每版都能**覆蓋安裝**、保留帳號與登入狀態。
+- build-2～5 用的是 CI 每台機器臨時產生的 debug 金鑰，彼此簽章不同、無法覆蓋，且金鑰未保存、無法救回；
+  從固定金鑰版（build-6 起）安裝時需最後一次解除安裝舊版並重新登入，之後不再需要。
+- 取捨：金鑰與密碼直接放在 repo（個人側載 App、自己手動安裝），方便 CI 簽章；
+  代價是拿到 repo 的人也能簽出可覆蓋的 APK，所以只從本 repo Release 下載安裝。金鑰遺失/更換 = 全部帳號重登，勿刪勿換。

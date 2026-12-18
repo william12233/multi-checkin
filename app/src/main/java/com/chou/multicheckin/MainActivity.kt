@@ -4,6 +4,8 @@ import android.app.*
 import android.content.*
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.content.res.ColorStateList
 import android.os.*
 import android.view.*
 import android.webkit.*
@@ -72,22 +74,38 @@ class MainActivity : Activity() {
     private lateinit var root: LinearLayout
     private var webView: WebView? = null
     private val scope = CoroutineScope(Dispatchers.Main)
-    private val ink = Color.rgb(20, 24, 32); private val accent = Color.rgb(176, 124, 24)
+    // Design: 石墨底 + 金色主色（沿用使用者 WMP 的石墨柔和/影院黑金口味），高對比、密集排版、圓角矩形
+    private val bg = Color.rgb(23, 25, 29); private val cardBg = Color.rgb(34, 37, 43)
+    private val ink = Color.rgb(242, 243, 245); private val muted = Color.rgb(167, 173, 184)
+    private val accent = Color.rgb(217, 164, 65); private val onAccent = Color.rgb(24, 20, 8)
+    private val line = Color.rgb(52, 56, 64)
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun rounded(fill: Int, radius: Int = 12, stroke: Int? = null) = GradientDrawable().apply {
+        cornerRadius = dp(radius).toFloat(); setColor(fill); stroke?.let { setStroke(dp(1), it) } }
+    private fun ripple(fill: Int, radius: Int = 10) = RippleDrawable(
+        ColorStateList.valueOf(Color.argb(70, 255, 255, 255)), rounded(fill, radius), rounded(Color.WHITE, radius))
     private fun card(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(12), dp(14), dp(12))
-        background = GradientDrawable().apply { cornerRadius = dp(12).toFloat()
-            setColor(Color.WHITE); setStroke(dp(1), Color.rgb(210, 214, 222)) }
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(14), dp(6), dp(14), dp(6)) } }
+        orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(11), dp(14), dp(11))
+        background = rounded(cardBg, 12, line)
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(14), dp(5), dp(14), dp(5)) } }
     private fun btn(text: String, primary: Boolean = false) = Button(this).apply {
-        this.text = text; textSize = 14f; isAllCaps = false
-        setTextColor(if (primary) Color.WHITE else ink)
-        background = GradientDrawable().apply { cornerRadius = dp(10).toFloat()
-            setColor(if (primary) accent else Color.rgb(238, 240, 244)) }
-        layoutParams = LinearLayout.LayoutParams(-2, dp(42)).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) } }
-    private fun label(text: String, size: Float = 15f, bold: Boolean = false) = TextView(this).apply {
-        this.text = text; textSize = size; setTextColor(ink)
+        this.text = text; textSize = 13.5f; isAllCaps = false; stateListAnimator = null
+        setTextColor(if (primary) onAccent else ink); if (primary) setTypeface(typeface, android.graphics.Typeface.BOLD)
+        background = ripple(if (primary) accent else Color.rgb(44, 48, 56))
+        layoutParams = LinearLayout.LayoutParams(-2, dp(40)).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) } }
+    private fun iconBtn(icon: Int, desc: String, onClick: () -> Unit) = ImageButton(this).apply {
+        setImageResource(icon); contentDescription = desc; setColorFilter(muted)
+        background = ripple(Color.TRANSPARENT); scaleType = ImageView.ScaleType.CENTER_INSIDE
+        setPadding(dp(9), dp(9), dp(9), dp(9))
+        layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+        setOnClickListener { onClick() } }
+    private fun label(text: String, size: Float = 14f, bold: Boolean = false, color: Int = ink) = TextView(this).apply {
+        this.text = text; textSize = size; setTextColor(color)
         if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD) }
+    private fun statusColor(status: String) = when {
+        status.contains("成功") || status.contains("已簽到") -> Color.rgb(74, 199, 120)
+        status.contains("登入掉了") || status.contains("失敗") -> Color.rgb(240, 96, 84)
+        else -> muted }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -99,9 +117,10 @@ class MainActivity : Activity() {
     private fun showHome() {
         webView?.destroy(); webView = null
         val scroll = ScrollView(this); root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(246, 247, 249)); setPadding(0, dp(10), 0, dp(20)) }
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(bg); setPadding(0, dp(10), 0, dp(20)) }
         scroll.addView(root); setContentView(scroll)
-        root.addView(label("多帳號簽到", 22f, true).apply { setPadding(dp(16), dp(8), dp(16), dp(2)) })
+        root.addView(label("多帳號簽到", 21f, true).apply { setPadding(dp(16), dp(10), dp(16), 0) })
+        root.addView(label("每個帳號獨立分頁，登入不串號", 12.5f, color = muted).apply { setPadding(dp(16), dp(2), dp(16), dp(4)) })
         val accounts = Store.accounts(this); val scripts = Store.scripts(this)
         val runBtn = btn("一鍵簽到全部帳號（${accounts.size}）", true).apply {
             layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply { setMargins(dp(14), dp(8), dp(14), dp(8)) }
@@ -112,12 +131,20 @@ class MainActivity : Activity() {
         accounts.forEach { acc ->
             val script = scripts.firstOrNull { it.id == acc.scriptId }
             root.addView(card().apply {
-                addView(label(acc.name, 17f, true))
-                addView(label("${script?.name ?: acc.scriptId}　·　${acc.status}", 13f))
-                addView(LinearLayout(this@MainActivity).apply {
-                    addView(btn("開啟分頁登入", true).apply { setOnClickListener { openTab(acc) } })
-                    addView(btn("改名").apply { setOnClickListener { rename(acc) } })
-                    addView(btn("刪除").apply { setOnClickListener { confirmDelete(acc) } }) })
+                val top = LinearLayout(this@MainActivity).apply { gravity = Gravity.CENTER_VERTICAL }
+                top.addView(View(this@MainActivity).apply {
+                    background = rounded(statusColor(acc.status), 4)
+                    layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { setMargins(0, 0, dp(9), 0) } })
+                top.addView(LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    addView(label(acc.name, 15.5f, true))
+                    addView(label("${script?.name ?: acc.scriptId} · ${acc.status}", 12f, color = muted)) })
+                top.addView(iconBtn(android.R.drawable.ic_menu_edit, "改名") { rename(acc) })
+                top.addView(iconBtn(android.R.drawable.ic_menu_delete, "刪除") { confirmDelete(acc) })
+                addView(top)
+                addView(btn("開啟分頁登入", true).apply {
+                    layoutParams = LinearLayout.LayoutParams(-1, dp(40)).apply { setMargins(0, dp(8), 0, 0) }
+                    setOnClickListener { openTab(acc) } })
             })
         }
         root.addView(btn("＋ 新增帳號").apply {
@@ -137,7 +164,7 @@ class MainActivity : Activity() {
                         p.edit().putInt("hour", h).putInt("minute", m).apply(); Reminder.schedule(this@MainActivity); showHome()
                     }, p.getInt("hour", 16), p.getInt("minute", 10), true).show() } })
             addView(row)
-            addView(label("通知時間到點開 App，即可一鍵簽到全部。", 12f))
+            addView(label("通知時間到點開 App，即可一鍵簽到全部。", 12f, color = muted))
         })
     }
 
@@ -272,8 +299,8 @@ class MainActivity : Activity() {
     private fun runAll() {
         val accounts = Store.accounts(this); if (accounts.isEmpty()) { toast("先新增帳號"); return }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(14), dp(14), dp(14)) }
-        val status = label("準備中…", 16f, true); layout.addView(status)
+        val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg); setPadding(dp(14), dp(14), dp(14), dp(14)) }
+        val status = label("準備中…", 15f, true); layout.addView(status)
         val holder = FrameLayout(this); layout.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(layout)
         scope.launch {

@@ -311,7 +311,7 @@ class MainActivity : Activity() {
             wv.loadUrl(url)
             Handler(Looper.getMainLooper()).postDelayed({ if (cont.isActive) cont.resume(Unit) {} }, 20000)
         }
-        delay(800)
+        delay(150)
     }
 
     // Find a visible clickable whose text matches (regex or contains) and click the real
@@ -336,7 +336,7 @@ class MainActivity : Activity() {
             val r = eval(wv, clickJs(texts, regex))
             if (r.isNotEmpty()) return r
             if (System.currentTimeMillis() >= deadline) return null
-            delay(500)
+            delay(250)
         }
     }
     private suspend fun pollText(wv: WebView, texts: List<String>, regex: Boolean, timeoutMs: Long): String? {
@@ -346,39 +346,67 @@ class MainActivity : Activity() {
             val hit = texts.firstOrNull { if (regex) Regex(it).containsMatchIn(text) else text.contains(it) }
             if (hit != null) return hit
             if (System.currentTimeMillis() >= deadline) return null
-            delay(500)
+            delay(250)
         }
     }
 
+    // One poll that decides claim-vs-already: click the claim button the moment it
+    // renders, or report already-claimed the moment the dialog shows claimed state.
+    // Returns "claimed:<text>", "already", or "" (keep polling).
+    private fun claimOrAlreadyJs(claimPattern: String, already: List<String>) = """(function(){$jsPrelude
+        var re=new RegExp(${JSONObject.quote(claimPattern)});
+        var els=[...document.querySelectorAll('button,a,[role=button],input[type=button],input[type=submit],div,span')];
+        var cands=[];
+        els.forEach(function(e){if(e.disabled||!__mcVis(e))return;var t=__mcText(e);
+          if(!t||t.length>60||!re.test(t))return;
+          var pri=/^(BUTTON|A|INPUT)$/.test(e.tagName)||e.getAttribute('role')==='button'?0:1;
+          cands.push({e:e,t:t,pri:pri});});
+        if(cands.length){cands.sort(function(a,b){return a.pri-b.pri||a.t.length-b.t.length;});
+          __mcClick(cands[0].e);return 'claimed:'+cands[0].t;}
+        var body=document.body?document.body.innerText:'';
+        var already=${JSONArray(already)};
+        if(body.indexOf('每日簽到')>=0 &&
+           (already.some(function(t){return body.indexOf(t)>=0;}) ||
+            /\d{1,2}:\d{2}:\d{2}/.test(body))) return 'already';
+        return '';})()"""
+
     private suspend fun runScript(wv: WebView, script: SiteScript): RunOutcome {
         val log = mutableListOf<String>()
+        val t0 = System.currentTimeMillis()
         loadAndWait(wv, script.startUrl)
         log.add("已開啟 ${script.startUrl}")
         val claimRe = script.claimPattern?.let { Regex(it) }
-        // SPA: poll until something recognizable renders instead of one fixed wait.
+        // SPA: poll fast and move on as soon as anything recognizable renders, or the
+        // page body is clearly rendered (entry steps poll/retry on their own). The 6s
+        // cap is only a fallback for a truly stuck page, not the normal path.
         var text = ""
         var claimPresent = false
-        val settleDeadline = System.currentTimeMillis() + 15000
+        val settleStart = System.currentTimeMillis()
+        val settleDeadline = settleStart + 6000
         while (true) {
             text = pageText(wv)
             claimPresent = claimRe?.containsMatchIn(text) == true
             if (claimPresent || script.already.any { text.contains(it) } ||
-                script.loginDropped.any { text.contains(it) } || text.contains("每日簽到")) break
+                script.loginDropped.any { text.contains(it) } || text.contains("每日簽到") ||
+                text.length >= 200) break
             if (System.currentTimeMillis() >= settleDeadline) break
-            delay(700)
+            delay(250)
         }
+        val settleMs = System.currentTimeMillis() - settleStart
         log.add("頁面狀態：" + when {
             claimPresent -> "看到領取按鈕"
             script.already.any { text.contains(it) } -> "顯示已簽到文字"
             script.loginDropped.any { text.contains(it) } -> "顯示未登入文字"
             text.contains("每日簽到") -> "簽到彈窗已開、尚無領取按鈕"
-            else -> "未辨識（等了 15 秒）" })
+            text.length >= 200 -> "頁面已渲染"
+            else -> "未辨識（等了 ${settleMs / 1000} 秒）" })
         if (!claimPresent && script.already.any { text.contains(it) })
             return RunOutcome("今日已簽到", log)
         if (!claimPresent && script.loginDropped.any { text.contains(it) })
             return RunOutcome("登入掉了，請開啟分頁重新登入", log)
 
         var clickedClaim: String? = null
+        var alreadyDetected = false
         for (i in 0 until script.steps.length()) {
             val st = script.steps.getJSONObject(i)
             val type = st.getString("type")
@@ -413,40 +441,76 @@ class MainActivity : Activity() {
                         ok = eval(wv, """(function(){$jsPrelude
                             var e=document.querySelector(${JSONObject.quote(sel)});
                             if(e&&__mcVis(e)){__mcClick(e);return 'ok';}return '';})()""") == "ok"
-                        if (!ok) delay(500)
+                        if (!ok) delay(250)
                     }
                     log.add("步驟${i + 1} clickSelector $sel：" + if (ok) "已點" else "找不到")
                 }
+                "claimOrAlready" -> {
+                    // Poll claim-button vs already-claimed in one loop; whichever
+                    // appears first decides immediately (no separate long waits).
+                    val timeout = st.optLong("timeoutMs", 6000)
+                    val deadline = System.currentTimeMillis() + timeout
+                    var decided = ""
+                    while (decided.isEmpty()) {
+                        decided = eval(wv, claimOrAlreadyJs(
+                            script.claimPattern ?: "領取", script.already))
+                        if (decided.isEmpty()) {
+                            if (System.currentTimeMillis() >= deadline) break
+                            delay(250)
+                        }
+                    }
+                    when {
+                        decided.startsWith("claimed:") -> {
+                            clickedClaim = decided.removePrefix("claimed:")
+                            log.add("步驟${i + 1} claimOrAlready：點到「$clickedClaim」")
+                        }
+                        decided == "already" -> {
+                            alreadyDetected = true
+                            log.add("步驟${i + 1} claimOrAlready：彈窗顯示今日已簽到")
+                        }
+                        else -> log.add("步驟${i + 1} claimOrAlready：${timeout / 1000} 秒內無領取按鈕也無已簽到跡象")
+                    }
+                }
                 "js" -> {
-                    val r = eval(wv, "(function(){$jsPrelude\n${st.getString("code")}\n})()")
+                    // Retry while the script reports not-found (entry icon may render late).
+                    val timeout = st.optLong("timeoutMs", 0)
+                    val deadline = System.currentTimeMillis() + timeout
+                    var r = eval(wv, "(function(){$jsPrelude\n${st.getString("code")}\n})()")
+                    while (r.contains("not-found") && System.currentTimeMillis() < deadline) {
+                        delay(300)
+                        r = eval(wv, "(function(){$jsPrelude\n${st.getString("code")}\n})()")
+                    }
                     log.add("步驟${i + 1} js：" + r.ifBlank { "（無回傳）" })
                 }
             }
         }
 
+        if (alreadyDetected && clickedClaim == null)
+            return RunOutcome("今日已簽到",
+                log + "確認：已簽到（共 ${(System.currentTimeMillis() - t0) / 1000} 秒）")
         // Confirm: success/already text, or claim button gone after we clicked it,
         // or dialog showing countdown with no claim button (= already claimed today).
-        val confirmDeadline = System.currentTimeMillis() + 10000
+        val confirmDeadline = System.currentTimeMillis() + 6000
         while (true) {
             text = pageText(wv)
             val claimGone = claimRe == null || !claimRe.containsMatchIn(text)
             when {
                 script.success.any { text.contains(it) } ->
                     return RunOutcome(if (clickedClaim != null) "簽到成功" else "今日已簽到",
-                        log + "確認：看到成功文字")
+                        log + "確認：看到成功文字（共 ${(System.currentTimeMillis() - t0) / 1000} 秒）")
                 clickedClaim != null && claimGone ->
-                    return RunOutcome("簽到成功", log + "確認：領取按鈕已消失")
+                    return RunOutcome("簽到成功", log + "確認：領取按鈕已消失（共 ${(System.currentTimeMillis() - t0) / 1000} 秒）")
                 clickedClaim == null && claimGone && text.contains("每日簽到") &&
                     (script.already.any { text.contains(it) } ||
                      Regex("""\d{1,2}:\d{2}:\d{2}""").containsMatchIn(text)) ->
-                    return RunOutcome("今日已簽到", log + "確認：彈窗無領取按鈕（已領/倒數中）")
+                    return RunOutcome("今日已簽到", log + "確認：彈窗無領取按鈕（已領/倒數中，共 ${(System.currentTimeMillis() - t0) / 1000} 秒）")
                 clickedClaim == null && script.loginDropped.any { text.contains(it) } ->
                     return RunOutcome("登入掉了，請開啟分頁重新登入", log + "確認：顯示未登入文字")
             }
             if (System.currentTimeMillis() >= confirmDeadline) break
-            delay(700)
+            delay(300)
         }
-        log.add("確認：10 秒內無成功跡象" +
+        log.add("確認：6 秒內無成功跡象" +
             if (clickedClaim != null) "（有點到領取但按鈕還在）" else "（沒點到領取）")
         return RunOutcome("未確認結果，請開啟分頁看一下", log)
     }

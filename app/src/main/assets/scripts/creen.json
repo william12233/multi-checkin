@@ -1,52 +1,52 @@
 {
-    "alreadyTexts": [
-        "\u4eca\u65e5\u5df2\u7c3d\u5230",
-        "\u5df2\u9818\u53d6",
-        "\u660e\u65e5\u518d\u4f86",
-        "\u4e0b\u6b21\u7c3d\u5230"
-    ],
-    "claimPattern": "\u9818\u53d6.*\u7a4d\u5206",
-    "id": "creen",
-    "loginDroppedTexts": [
-        "Guest",
-        "\u4f7f\u7528 Google \u5e33\u865f\u7e7c\u7e8c"
-    ],
-    "name": "Creen.ai",
-    "startUrl": "https://www.creen.ai/zh-Hant",
-    "steps": [
-        {
-            "optional": true,
-            "regex": true,
-            "texts": [
-                "\u9818\u53d6.*\u7a4d\u5206"
-            ],
-            "timeoutMs": 1500,
-            "type": "clickText"
-        },
-        {
-            "code": "var body=document.body?document.body.innerText:''; if(body.indexOf('\u6bcf\u65e5\u7c3d\u5230')>=0 && /\u9818\u53d6.*\u7a4d\u5206/.test(body)) return 'entry:dialog-already-open'; var els=[...document.querySelectorAll('button,a,[role=button]')].filter(function(e){return __mcVis(e);}); var gift=els.find(function(e){return /gift|\u7c3d\u5230|reward/i.test((e.getAttribute('aria-label')||'')+' '+(e.title||'')+' '+(e.innerHTML||''));}); if(gift){__mcClick(gift); return 'entry:gift-icon';} var imgs=[...document.querySelectorAll('img')].filter(function(e){var r=e.getBoundingClientRect(); return __mcVis(e)&&r.top<160&&r.left>window.innerWidth*0.6;}); if(imgs.length){var t=imgs[imgs.length-1]; var p=t.closest('button,a,[role=button]')||t; __mcClick(p); return 'entry:avatar-menu';} return 'entry:not-found';",
-            "skipIfClicked": true,
-            "timeoutMs": 4000,
-            "type": "js"
-        },
-        {
-            "optional": true,
-            "skipIfClicked": true,
-            "texts": [
-                "\u6bcf\u65e5\u7c3d\u5230"
-            ],
-            "timeoutMs": 3000,
-            "type": "clickText"
-        },
-        {
-            "optional": true,
-            "timeoutMs": 6000,
-            "type": "claimOrAlready"
-        }
-    ],
-    "successTexts": [
-        "\u7c3d\u5230\u6210\u529f",
-        "\u9818\u53d6\u6210\u529f",
-        "\u5df2\u9818\u53d6"
-    ]
+  "id": "creen",
+  "name": "Creen.ai",
+  "startUrl": "https://www.creen.ai/zh-Hant",
+  "claimPattern": "領取.*(積分|大獎)",
+  "loginDroppedTexts": [
+    "Guest",
+    "使用 Google 帳號繼續"
+  ],
+  "alreadyTexts": [
+    "今日已簽到",
+    "已領取",
+    "明日再來",
+    "下次簽到"
+  ],
+  "successTexts": [
+    "簽到成功",
+    "領取成功",
+    "已領取"
+  ],
+  "steps": [
+    {
+      "optional": true,
+      "regex": true,
+      "texts": [
+        "領取.*(積分|大獎)"
+      ],
+      "timeoutMs": 1500,
+      "type": "clickText"
+    },
+    {
+      "code": "var body=document.body?document.body.innerText:''; if(body.indexOf('每日簽到')>=0 && /領取.*(積分|大獎)/.test(body)) return 'entry:dialog-already-open'; var els=[...document.querySelectorAll('button,a,[role=button]')].filter(function(e){return __mcVis(e);}); var gift=els.find(function(e){return /gift|簽到|reward/i.test((e.getAttribute('aria-label')||'')+' '+(e.title||'')+' '+(e.innerHTML||''));}); if(gift){__mcClick(gift); return 'entry:gift-icon';} var imgs=[...document.querySelectorAll('img')].filter(function(e){var r=e.getBoundingClientRect(); return __mcVis(e)&&r.top<160&&r.left>window.innerWidth*0.6;}); if(imgs.length){var t=imgs[imgs.length-1]; var p=t.closest('button,a,[role=button]')||t; __mcClick(p); return 'entry:avatar-menu';} return 'entry:not-found';",
+      "skipIfClicked": true,
+      "timeoutMs": 4000,
+      "type": "js"
+    },
+    {
+      "optional": true,
+      "skipIfClicked": true,
+      "texts": [
+        "每日簽到"
+      ],
+      "timeoutMs": 3000,
+      "type": "clickText"
+    },
+    {
+      "optional": true,
+      "timeoutMs": 6000,
+      "type": "claimOrAlready"
+    }
+  ]
 }

@@ -287,6 +287,15 @@ class MainActivity : Activity() {
             try{e.dispatchEvent(new PointerEvent(t,{bubbles:true,cancelable:true,view:window,pointerId:1}));}
             catch(_){e.dispatchEvent(new MouseEvent(t,{bubbles:true,cancelable:true,view:window}));}});
           e.click();};
+        // True if e sits inside the 每日簽到 dialog (ancestor narrower than the viewport
+        // whose text has the dialog heading + footer). Used to prefer the dialog's claim
+        // button over any other 領取 button elsewhere on the page.
+        window.__mcInDlg=function(e){var n=e;
+          for(var i=0;i<8&&n;i++){var t=__mcText(n);
+            if(t.indexOf('每日簽到')>=0&&t.indexOf('漏簽')>=0&&
+               n.getBoundingClientRect().width<window.innerWidth*0.99)return true;
+            n=n.parentElement;}
+          return false;};
     """.trimIndent()
 
     private suspend fun eval(wv: WebView, js: String): String {
@@ -325,8 +334,8 @@ class MainActivity : Activity() {
           var ok=useRe?pats.some(function(p){return new RegExp(p).test(t);})
                       :pats.some(function(p){return t===p||t.indexOf(p)>=0;});
           if(ok){var pri=/^(BUTTON|A|INPUT)$/.test(e.tagName)||e.getAttribute('role')==='button'?0:1;
-            cands.push({e:e,t:t,pri:pri});}});
-        cands.sort(function(a,b){return a.pri-b.pri||a.t.length-b.t.length;});
+            cands.push({e:e,t:t,pri:pri,dlg:__mcInDlg(e)?0:1});}});
+        cands.sort(function(a,b){return a.dlg-b.dlg||a.pri-b.pri||a.t.length-b.t.length;});
         if(!cands.length)return '';
         __mcClick(cands[0].e);return cands[0].t;})()"""
 
@@ -360,8 +369,8 @@ class MainActivity : Activity() {
         els.forEach(function(e){if(e.disabled||!__mcVis(e))return;var t=__mcText(e);
           if(!t||t.length>60||!re.test(t))return;
           var pri=/^(BUTTON|A|INPUT)$/.test(e.tagName)||e.getAttribute('role')==='button'?0:1;
-          cands.push({e:e,t:t,pri:pri});});
-        if(cands.length){cands.sort(function(a,b){return a.pri-b.pri||a.t.length-b.t.length;});
+          cands.push({e:e,t:t,pri:pri,dlg:__mcInDlg(e)?0:1});});
+        if(cands.length){cands.sort(function(a,b){return a.dlg-b.dlg||a.pri-b.pri||a.t.length-b.t.length;});
           __mcClick(cands[0].e);return 'claimed:'+cands[0].t;}
         var body=document.body?document.body.innerText:'';
         var already=${JSONArray(already)};
@@ -488,18 +497,24 @@ class MainActivity : Activity() {
         if (alreadyDetected && clickedClaim == null)
             return RunOutcome("今日已簽到",
                 log + "確認：已簽到（共 ${(System.currentTimeMillis() - t0) / 1000} 秒）")
-        // Confirm: success/already text, or claim button gone after we clicked it,
+        // Confirm: success/already text, or the exact claim button we clicked is gone,
         // or dialog showing countdown with no claim button (= already claimed today).
+        // Day-7 claim resets the cycle, so a NEW claim button （第1天） may appear right
+        // after; keying on the clicked button's own text handles that. Require it gone
+        // on 2 consecutive polls so a transient re-render isn't read as success.
         val confirmDeadline = System.currentTimeMillis() + 6000
+        var clickedGonePolls = 0
         while (true) {
             text = pageText(wv)
             val claimGone = claimRe == null || !claimRe.containsMatchIn(text)
+            clickedGonePolls = if (clickedClaim != null && !text.contains(clickedClaim))
+                clickedGonePolls + 1 else 0
             when {
                 script.success.any { text.contains(it) } ->
                     return RunOutcome(if (clickedClaim != null) "簽到成功" else "今日已簽到",
                         log + "確認：看到成功文字（共 ${(System.currentTimeMillis() - t0) / 1000} 秒）")
-                clickedClaim != null && claimGone ->
-                    return RunOutcome("簽到成功", log + "確認：領取按鈕已消失（共 ${(System.currentTimeMillis() - t0) / 1000} 秒）")
+                clickedClaim != null && clickedGonePolls >= 2 ->
+                    return RunOutcome("簽到成功", log + "確認：領取按鈕「$clickedClaim」已消失（共 ${(System.currentTimeMillis() - t0) / 1000} 秒）")
                 clickedClaim == null && claimGone && text.contains("每日簽到") &&
                     (script.already.any { text.contains(it) } ||
                      Regex("""\d{1,2}:\d{2}:\d{2}""").containsMatchIn(text)) ->

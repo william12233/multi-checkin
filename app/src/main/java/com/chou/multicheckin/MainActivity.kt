@@ -118,7 +118,7 @@ class MainActivity : Activity() {
     private fun statusColor(status: String) = when {
         status.contains("成功") || status.contains("已簽到") -> Color.rgb(74, 199, 120)
         status.contains("登入掉了") || status.contains("失敗") -> Color.rgb(240, 96, 84)
-        status.contains("未確認") -> Color.rgb(240, 178, 84)
+        status.contains("未確認") || status.contains("未驗證") -> Color.rgb(240, 178, 84)
         else -> muted }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -265,7 +265,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f); setPadding(dp(8), 0, 0, 0) })
         bar.addView(btn("重新整理").apply { setOnClickListener { wv.reload() } })
         bar.addView(btn("執行簽到", true).apply { setOnClickListener {
-            scope.launch { val o = runScript(wv, script)
+            scope.launch { val o = runScript(wv, script, acc.name) { toast(it) }
                 showResults(listOf(Triple(acc.name, o.result, o.log))) {} } } })
         layout.addView(bar)
         layout.addView(wv, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -282,6 +282,18 @@ class MainActivity : Activity() {
           if(r.width<2||r.height<2)return false;var s=getComputedStyle(e);
           return s.display!=='none'&&s.visibility!=='hidden'&&parseFloat(s.opacity)>0;};
         window.__mcText=function(e){return ((e.innerText||e.textContent||'')+'').replace(/\s+/g,' ').trim();};
+        // Disabled may be only visual (greyed/opacity) or on an ancestor button
+        // while the matched element is an inner span — check up the tree.
+        window.__mcDisabled=function(e){var n=e;
+          for(var i=0;i<5&&n;i++){var s=getComputedStyle(n);
+            if(n.disabled||n.getAttribute('aria-disabled')==='true'||
+               /disabled|cursor-not-allowed|opacity-[0-6]0/.test(
+                 n.className&&n.className.toString?n.className.toString():'')||
+               s.cursor==='not-allowed'||s.pointerEvents==='none'||
+               parseFloat(s.opacity)<=0.6)return true;
+            if(/^(BUTTON|A)$/.test(n.tagName)||n.getAttribute('role')==='button')break;
+            n=n.parentElement;}
+          return false;};
         window.__mcClick=function(e){try{e.scrollIntoView({block:'center'});}catch(_){}
           ['pointerdown','mousedown','pointerup','mouseup'].forEach(function(t){
             try{e.dispatchEvent(new PointerEvent(t,{bubbles:true,cancelable:true,view:window,pointerId:1}));}
@@ -329,7 +341,7 @@ class MainActivity : Activity() {
         var pats=${JSONArray(texts)};var useRe=$regex;
         var els=[...document.querySelectorAll('button,a,[role=button],input[type=button],input[type=submit],div,span')];
         var cands=[];
-        els.forEach(function(e){if(e.disabled||!__mcVis(e))return;var t=__mcText(e);
+        els.forEach(function(e){if(__mcDisabled(e)||!__mcVis(e))return;var t=__mcText(e);
           if(!t||t.length>60)return;
           var ok=useRe?pats.some(function(p){return new RegExp(p).test(t);})
                       :pats.some(function(p){return t===p||t.indexOf(p)>=0;});
@@ -361,25 +373,52 @@ class MainActivity : Activity() {
 
     // One poll that decides claim-vs-already: click the claim button the moment it
     // renders, or report already-claimed the moment the dialog shows claimed state.
-    // Returns "claimed:<text>", "already", or "" (keep polling).
+    // Returns "claimed:<text>", "already", "verify:<disabled claim text>" (manual
+    // verification pending), or "" (keep polling).
     private fun claimOrAlreadyJs(claimPattern: String, already: List<String>) = """(function(){$jsPrelude
         var re=new RegExp(${JSONObject.quote(claimPattern)});
         var els=[...document.querySelectorAll('button,a,[role=button],input[type=button],input[type=submit],div,span')];
-        var cands=[];
-        els.forEach(function(e){if(e.disabled||!__mcVis(e))return;var t=__mcText(e);
+        var cands=[];var disabledClaim='';
+        els.forEach(function(e){if(!__mcVis(e))return;var t=__mcText(e);
           if(!t||t.length>60||!re.test(t))return;
+          if(__mcDisabled(e)){if(__mcInDlg(e)||!disabledClaim)disabledClaim=t;return;}
           var pri=/^(BUTTON|A|INPUT)$/.test(e.tagName)||e.getAttribute('role')==='button'?0:1;
           cands.push({e:e,t:t,pri:pri,dlg:__mcInDlg(e)?0:1});});
         if(cands.length){cands.sort(function(a,b){return a.dlg-b.dlg||a.pri-b.pri||a.t.length-b.t.length;});
           __mcClick(cands[0].e);return 'claimed:'+cands[0].t;}
         var body=document.body?document.body.innerText:'';
         var already=${JSONArray(already)};
-        if(body.indexOf('每日簽到')>=0 &&
+        var alreadyHit=body.indexOf('每日簽到')>=0 &&
            (already.some(function(t){return body.indexOf(t)>=0;}) ||
-            /\d{1,2}:\d{2}:\d{2}/.test(body))) return 'already';
+            /\d{1,2}:\d{2}:\d{2}/.test(body));
+        // Manual-assist verification (e.g. Cloudflare Turnstile): the claim button
+        // stays disabled until the USER taps the checkbox. We only detect and wait;
+        // never click/solve the verification ourselves.
+        var verifyPresent=!!document.querySelector(
+            'iframe[src*="challenges.cloudflare.com"],.cf-turnstile,[data-sitekey]') ||
+          body.indexOf('驗證您是人類')>=0||body.indexOf('Verify you are human')>=0;
+        if(verifyPresent&&disabledClaim)return 'verify:'+disabledClaim;
+        if(alreadyHit)return 'already';
+        if(verifyPresent&&body.indexOf('每日簽到')>=0)return 'verify:';
         return '';})()"""
 
-    private suspend fun runScript(wv: WebView, script: SiteScript): RunOutcome {
+    private fun alertNeedsVerification() {
+        try {
+            val vib = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            if (Build.VERSION.SDK_INT >= 26)
+                vib.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 250, 120, 250), -1))
+            else @Suppress("DEPRECATION") vib.vibrate(longArrayOf(0, 250, 120, 250), -1)
+        } catch (e: Exception) { }
+        try {
+            android.media.RingtoneManager.getRingtone(this,
+                android.media.RingtoneManager.getDefaultUri(
+                    android.media.RingtoneManager.TYPE_NOTIFICATION))?.play()
+        } catch (e: Exception) { }
+    }
+
+    private suspend fun runScript(wv: WebView, script: SiteScript,
+                                  accountName: String = "",
+                                  onStatus: (String) -> Unit = {}): RunOutcome {
         val log = mutableListOf<String>()
         val t0 = System.currentTimeMillis()
         loadAndWait(wv, script.startUrl)
@@ -416,6 +455,8 @@ class MainActivity : Activity() {
 
         var clickedClaim: String? = null
         var alreadyDetected = false
+        var verificationWaited = false
+        var verificationTimeout = false
         for (i in 0 until script.steps.length()) {
             val st = script.steps.getJSONObject(i)
             val type = st.getString("type")
@@ -458,25 +499,45 @@ class MainActivity : Activity() {
                     // Poll claim-button vs already-claimed in one loop; whichever
                     // appears first decides immediately (no separate long waits).
                     val timeout = st.optLong("timeoutMs", 6000)
-                    val deadline = System.currentTimeMillis() + timeout
+                    var deadline = System.currentTimeMillis() + timeout
                     var decided = ""
-                    while (decided.isEmpty()) {
+                    while (true) {
                         decided = eval(wv, claimOrAlreadyJs(
                             script.claimPattern ?: "領取", script.already))
-                        if (decided.isEmpty()) {
-                            if (System.currentTimeMillis() >= deadline) break
-                            delay(250)
+                        if (decided.startsWith("verify:")) {
+                            // Pause for the user to tap the verification checkbox
+                            // himself; poll until the claim button enables (then the
+                            // next poll clicks it) or 120s pass. Dialog stays front.
+                            if (!verificationWaited) {
+                                verificationWaited = true
+                                deadline = System.currentTimeMillis() + 120_000
+                                log.add("步驟${i + 1} claimOrAlready：偵測到人機驗證，領取按鈕未啟用，停下等你點驗證（最多 120 秒）")
+                                onStatus("需要你點驗證：$accountName")
+                                wv.requestFocus()
+                                alertNeedsVerification()
+                            }
+                            if (System.currentTimeMillis() >= deadline) {
+                                verificationTimeout = true
+                                decided = "verify-timeout"; break
+                            }
+                            delay(500); continue
                         }
+                        if (decided.isNotEmpty()) break
+                        if (System.currentTimeMillis() >= deadline) break
+                        delay(250)
                     }
                     when {
                         decided.startsWith("claimed:") -> {
                             clickedClaim = decided.removePrefix("claimed:")
-                            log.add("步驟${i + 1} claimOrAlready：點到「$clickedClaim」")
+                            log.add("步驟${i + 1} claimOrAlready：點到「$clickedClaim」" +
+                                if (verificationWaited) "（手動驗證通過）" else "")
                         }
                         decided == "already" -> {
                             alreadyDetected = true
                             log.add("步驟${i + 1} claimOrAlready：彈窗顯示今日已簽到")
                         }
+                        decided == "verify-timeout" ->
+                            log.add("步驟${i + 1} claimOrAlready：等了 120 秒未完成驗證，跳過此帳號")
                         else -> log.add("步驟${i + 1} claimOrAlready：${timeout / 1000} 秒內無領取按鈕也無已簽到跡象")
                     }
                 }
@@ -494,6 +555,9 @@ class MainActivity : Activity() {
             }
         }
 
+        if (verificationTimeout && clickedClaim == null)
+            return RunOutcome("未驗證，跳過",
+                log + "確認：人機驗證逾時未完成（共 ${(System.currentTimeMillis() - t0) / 1000} 秒）")
         if (alreadyDetected && clickedClaim == null)
             return RunOutcome("今日已簽到",
                 log + "確認：已簽到（共 ${(System.currentTimeMillis() - t0) / 1000} 秒）")
@@ -579,7 +643,7 @@ class MainActivity : Activity() {
                 status.text = "簽到中：${acc.name}（${results.size + 1}/${accounts.size}）"
                 val wv = makeWebView(acc); holder.removeAllViews(); holder.addView(wv)
                 val script = scripts.first { it.id == acc.scriptId }
-                val o = try { runScript(wv, script) }
+                val o = try { runScript(wv, script, acc.name) { status.text = it } }
                         catch (e: Exception) { RunOutcome("失敗：${e.message}", emptyList()) }
                 acc.status = o.result; results.add(Triple(acc.name, o.result, o.log)); wv.destroy()
             }
